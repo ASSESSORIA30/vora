@@ -30,15 +30,16 @@ export const tour = {
       { name: 'lg', width: 1660, format: 'avif', crf: 14, sharpen: 0.45 },
       { name: 'sm', width: 1080, format: 'webp', quality: 86, sharpen: 0.35 },
     ],
-    /** Amplada dibuixada (px de dispositiu) a partir de la qual es fa servir `lg`. */
-    largeFrom: 1100,
+    /* La mida (lg o sm) la tria el motor: la més petita que omple l'obertura del quadre sense ampliar. */
   },
 
   /** Durada del recorregut, en alçades de pantalla d'scroll. */
   scrollLength: 9.5,
 
-  /** Suavitzat del moviment (0–1, per fotograma a 60 fps). Més baix = més inèrcia; més alt = més directe. */
-  smoothing: 0.2,
+  /*
+   * Sense suavitzat: el motor SkyTop UltraSharp (src/lib/ultrasharp) lliga el fotograma a la posició
+   * del scroll a cada refresc. L'alentiment al voltant de cada producte el dona `dwellWidth` + `dwell`.
+   */
 
   /** Alentiment al voltant de cada producte: amplada de la zona (s del vídeo). */
   dwellWidth: 0.95,

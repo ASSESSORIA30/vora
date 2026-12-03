@@ -7,7 +7,7 @@ import manifest from '../content/tour.manifest.json';
 import { business } from '../content/site.js';
 import { useLang } from '../lib/i18n.js';
 import { buildTimeline } from '../lib/tourTimeline.js';
-import { createTourPlayer } from '../lib/tourPlayer.js';
+import { UltraSharpEngine, chooseTier } from '../lib/ultrasharp/index.js';
 
 gsap.registerPlugin(ScrollTrigger, useGSAP);
 
@@ -29,15 +29,23 @@ function supportsAvif() {
   return avifCheck;
 }
 
-function pickVariant(avif) {
-  const lg = manifest.variants.lg;
-  if (!lg || (lg.format === 'avif' && !avif)) return 'sm';
-  // The opening of the frame is at most the screen width; the video covers it.
-  const { innerWidth: w, innerHeight: h } = window;
-  const opening = Math.min(w * 0.96, h * 1.78);
-  const drawn = Math.max(opening, (opening / Math.min(1.78, Math.max(1, w / h))) * manifest.aspect);
-  const need = drawn * Math.min(window.devicePixelRatio || 1, 2);
-  return need >= tour.output.largeFrom ? 'lg' : 'sm';
+/**
+ * The tour for the SkyTop UltraSharp engine: the same frames, the same speed along the scroll (the
+ * timeline's dwell around each stop) and the same framing. The engine picks the size: the native
+ * 1660×1244 frames wherever the opening has the device pixels for them, the 1080 ones elsewhere,
+ * and always the 1080 WebP frames where the browser cannot decode AVIF.
+ */
+function buildSequence(tl, avif) {
+  const frames = Array.from({ length: tl.count }, (_, i) => i);
+  const sizes = Object.fromEntries(Object.entries(manifest.variants).map(([k, v]) => [k, { w: v.width, h: v.height }]));
+  const tiers = avif ? sizes : { sm: sizes.sm };
+  return {
+    count: tl.count,
+    tiers,
+    url: frameUrl,
+    map: frames.map((i) => tl.progressAt(i)),
+    focus: { x: frames.map((i) => [i, tl.focusAt(i)[0]]), y: frames.map((i) => [i, tl.focusAt(i)[1]]) },
+  };
 }
 
 function StopText({ stop, text }) {
@@ -202,11 +210,11 @@ export function Tour({ skipRef }) {
   const root = useRef(null);
   const tl = useMemo(() => buildTimeline(tour, manifest), []);
   const [ready, setReady] = useState(false);
-  const [variant, setVariant] = useState(null);
+  const [avif, setAvif] = useState(null);
 
   useEffect(() => {
     let alive = true;
-    supportsAvif().then((avif) => alive && setVariant(pickVariant(avif)));
+    supportsAvif().then((ok) => alive && setAvif(ok));
     return () => {
       alive = false;
     };
@@ -234,7 +242,7 @@ export function Tour({ skipRef }) {
 
   useGSAP(
     () => {
-      if (!variant) return undefined;
+      if (avif === null) return undefined;
       const mm = gsap.matchMedia();
       mm.add(MOTION_QUERY, () => {
         const el = root.current;
@@ -247,18 +255,24 @@ export function Tour({ skipRef }) {
         const bar = q('.progress__fill')[0];
         const ticks = q('.progress__tick');
 
-        const v = manifest.variants[variant];
-        const player = createTourPlayer(canvas, {
-          count: tl.count,
-          src: (i) => frameUrl(variant, i),
-          width: v.width,
-          height: v.height,
-          focusAt: tl.focusAt,
+        // SkyTop UltraSharp, direct: the frame is the scroll position, read every refresh; only
+        // full-resolution frames are drawn; once the scroll stops the picture does not move again
+        // unless its exact frame arrives late (once at most). No smoothing of its own.
+        const engine = new UltraSharpEngine({
+          canvas,
+          sequence: buildSequence(tl, avif),
+          pickTier: chooseTier,
+          maxDpr: 2,
           onFirstFrame: () => setReady(true),
         });
+        const ro = new ResizeObserver(() => engine.resize());
+        ro.observe(canvas);
+        const onInput = () => engine.setInput();
+        window.addEventListener('wheel', onInput, { passive: true });
+        window.addEventListener('touchmove', onInput, { passive: true });
 
+        let progress = 0;
         let target = 0;
-        let shown = 0;
         const setVis = (node, o) => {
           node.style.setProperty('--o', o.toFixed(3));
           node.style.visibility = o > 0.001 ? 'visible' : 'hidden';
@@ -270,17 +284,22 @@ export function Tour({ skipRef }) {
           start: 'top top',
           end: 'bottom bottom',
           invalidateOnRefresh: true,
-          onUpdate: (self) => {
-            target = tl.frameAt(self.progress);
-          },
         });
-        target = tl.frameAt(st.progress);
-        shown = target;
+        // where the page is now (not where it was at the last scroll event)
+        const read = () => {
+          const len = st.end - st.start;
+          progress = len > 0 ? Math.min(1, Math.max(0, (window.scrollY - st.start) / len)) : 0;
+          target = tl.frameAt(progress);
+        };
+        read();
+        engine.snap(progress);
 
         const tick = () => {
-          const diff = target - shown;
-          shown = Math.abs(diff) < 0.02 ? target : shown + diff * (1 - (1 - tour.smoothing) ** Math.min(4, gsap.ticker.deltaRatio()));
-          player.setFrame(Math.min(shown, tl.last));
+          read();
+          engine.setProgress(progress);
+          engine.step();
+          // texts, progress bar and finale follow the scroll exactly too: no smoothing in between
+          const shown = target;
           setVis(intro, tl.introOpacity(shown));
           tl.stops.forEach((s, i) => setVis(cues[i], tl.stopOpacity(s, shown)));
           const fo = tl.finaleOpacity(shown);
@@ -299,24 +318,28 @@ export function Tour({ skipRef }) {
         tick();
         // Hook for automated tests (Playwright) — read-only.
         window.__tour = {
-          frame: () => shown,
+          frame: () => engine.shown,
           target: () => target,
           scrollFor: (p) => st.start + (st.end - st.start) * p,
           stops: tl.stops.map((s) => ({ id: s.id, frame: s.frame, p: tl.progressAt(s.frame) })),
           finaleP: tl.progressAt(tl.finaleFrame),
-          stats: player.stats,
-          variant,
+          stats: () => engine.stats,
+          variant: engine.tier,
         };
+        window.__ultrasharp = engine;
 
         return () => {
           gsap.ticker.remove(tick);
           st.kill();
-          player.destroy();
+          ro.disconnect();
+          window.removeEventListener('wheel', onInput);
+          window.removeEventListener('touchmove', onInput);
+          engine.destroy();
         };
       });
       return () => mm.revert();
     },
-    { scope: root, dependencies: [variant, tl] },
+    { scope: root, dependencies: [avif, tl] },
   );
 
 
